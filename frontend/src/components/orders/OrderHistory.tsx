@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useOrder } from "@/context/OrderContext";
 import { CATALOG_BY_ID } from "@/data/catalog";
 import { PIT_STOPS, PitStopId } from "@/data/pitStopConstantData";
-import type { OrderRecord } from "@/lib/types";
+import type { HistoryOrder } from "@/lib/types";
 import { Button, money, Notice, Pill } from "@/components/ui/kit";
 
 const STATUS_PILL: Record<string, { tone: "go" | "caution" | "neutral"; text: string }> = {
@@ -21,7 +21,7 @@ const TIME = new Intl.DateTimeFormat("en-AU", { weekday: "short", hour: "numeric
 export default function OrderHistory({ ticketCode }: { ticketCode: string }) {
   const router = useRouter();
   const { addToCart, setSelectedPitStopId } = useOrder();
-  const [orders, setOrders] = useState<OrderRecord[] | null>(null);
+  const [orders, setOrders] = useState<HistoryOrder[] | null>(null);
   const [failed, setFailed] = useState(false);
 
   const fetchHistory = useCallback(async () => {
@@ -29,7 +29,7 @@ export default function OrderHistory({ ticketCode }: { ticketCode: string }) {
       const res = await fetch(`/api/orders/history?ticketCode=${encodeURIComponent(ticketCode)}`, { cache: "no-store" });
       if (!res.ok) throw new Error(String(res.status));
       const json = await res.json();
-      setOrders((json.orders || json.data || []) as OrderRecord[]);
+      setOrders((json.orders || json.data || []) as HistoryOrder[]);
       setFailed(false);
     } catch {
       setFailed(true);
@@ -47,7 +47,7 @@ export default function OrderHistory({ ticketCode }: { ticketCode: string }) {
     void fetchHistory();
   };
 
-  function reorder(order: OrderRecord) {
+  function reorder(order: HistoryOrder) {
     for (const item of order.items) {
       if (!CATALOG_BY_ID.has(item.itemId)) continue;
       const catalogOptions = CATALOG_BY_ID.get(item.itemId)?.options ?? [];

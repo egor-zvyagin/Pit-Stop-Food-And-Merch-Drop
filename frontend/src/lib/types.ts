@@ -114,6 +114,28 @@ export interface OrderRecord {
   ttl?: number; // Epoch seconds for DynamoDB TTL
 }
 
+/**
+ * An order as the "past orders" list sees it, looked up by ticket code alone.
+ * Deliberately a short list of named fields: no collection PIN, no signed
+ * pass and no seat note.
+ */
+export interface HistoryOrder {
+  orderId: string;
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  isGroupOrder: boolean;
+  items: Array<Pick<OrderItemRecord, 'itemId' | 'name' | 'quantity' | 'unitPrice' | 'options'>>;
+  subtotal: number;
+  discountAmount: number;
+  serviceFee: number;
+  total: number;
+  loyaltyPointsEarned: number;
+  pickupStationId: string;
+  pickupStationName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface PricingBreakdown {
   subtotal: number;
   dynamicYieldDiscount: number;

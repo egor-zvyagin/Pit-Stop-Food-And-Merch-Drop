@@ -65,11 +65,11 @@ export async function POST(request: Request) {
     const idempotencyKey = headerIdempotencyKey || bodyIdempotencyKey;
 
     // 2. Validate order exists. Only staff may address an order by its PIN.
+    const vendor = isVendorRequest(request);
     const order =
-      (await db.getOrderById(orderId)) ||
-      (isVendorRequest(request) ? await db.getOrderByPin(orderId) : undefined);
+      (await db.getOrderById(orderId)) || (vendor ? await db.getOrderByPin(orderId) : undefined);
     if (!order) {
-      logger.log({ status: 404, error: `Order '${orderId}' not found in database` });
+      logger.log({ status: 404, error: 'Order not found' });
       return NextResponse.json(
         { success: false, error: `Order '${orderId}' not found in database` },
         { status: 404 }
@@ -78,7 +78,21 @@ export async function POST(request: Request) {
 
     // An order ID alone must not be enough to mark an order as paid: the
     // caller has to hold the order's collection PIN or the staff PIN.
-    if (resolveOrderAccess(request, order, bodyPin) === 'public') {
+    const caller = await resolveOrderAccess(request, order, bodyPin, vendor);
+    if (caller.pinLocked) {
+      const retryAfterSecs = caller.retryAfterSecs ?? 60;
+      logger.log({ status: 429, error: 'Order PIN locked' });
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'PIN_LOCKED',
+          error: 'Too many wrong PINs for this order. Try again later.',
+          retryAfterSeconds: retryAfterSecs,
+        },
+        { status: 429, headers: { 'Retry-After': String(retryAfterSecs) } }
+      );
+    }
+    if (caller.access === 'public') {
       logger.log({ status: 401, error: 'Missing or invalid order PIN' });
       return NextResponse.json(
         { success: false, error: 'Unauthorized: this order\'s collection PIN is required' },

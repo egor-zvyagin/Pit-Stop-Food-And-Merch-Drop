@@ -8,6 +8,7 @@ export interface OrderItemInput {
   sku?: string;
   name?: string;
   quantity: number;
+  /** Ignored. Prices come from the catalogue, never from the caller. */
   unitPrice?: number;
 }
 
@@ -63,7 +64,9 @@ export function calculateOrderPricing(
   for (const item of items) {
     const rawId = item.itemId || item.id || item.sku || '';
     const catalogItem = catalogMap.get(rawId);
-    const unitPrice = catalogItem ? catalogItem.price : item.unitPrice ?? 0;
+    // An item that is not in the catalogue has no price here. The orders API
+    // refuses such lines outright; a caller-supplied price is never used.
+    const unitPrice = catalogItem ? catalogItem.price : 0;
     const qty = Math.max(0, item.quantity || 0);
     subtotal += unitPrice * qty;
   }

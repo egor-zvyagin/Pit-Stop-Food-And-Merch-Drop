@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { db } from '@/lib/db/client';
 import { PublicOrderTracking } from '@/lib/types';
 import { createRateLimiter } from '@/lib/validation/rateLimit';
-import { createRequestLogger, generateRequestId } from '@/lib/logger';
+import { createRequestLogger, generateRequestId, loggableOrderId } from '@/lib/logger';
 
 // Always run on request: these responses are live data and must never be
 // frozen into the build.
@@ -16,7 +16,7 @@ export async function GET(
 ) {
   const requestId = generateRequestId();
   const { id } = await params;
-  const logger = createRequestLogger({ requestId, route: `/api/orders/${id}/public`, method: 'GET' });
+  const logger = createRequestLogger({ requestId, route: `/api/orders/${loggableOrderId(id)}/public`, method: 'GET' });
 
   // Rate Limiting
   const limit = rateLimiter.consume(request);
@@ -35,10 +35,12 @@ export async function GET(
       );
     }
 
-    const order = (await db.getOrderById(id)) || (await db.getOrderByPin(id));
+    // By order ID only. A PIN must never find an order here: with 9,000
+    // possible PINs, anyone could walk them all and list every open order.
+    const order = await db.getOrderById(id);
 
     if (!order) {
-      logger.log({ status: 404, error: `Order '${id}' not found` });
+      logger.log({ status: 404, error: 'Order not found' });
       return NextResponse.json(
         { success: false, error: `Order '${id}' not found` },
         { status: 404 }

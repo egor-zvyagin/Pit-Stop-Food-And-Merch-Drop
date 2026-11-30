@@ -110,10 +110,10 @@ flowchart TD
 ## Engineering highlights
 
 - **No overselling, no shared lockers.** Stock decrement, the locker-bay claim and order creation are one DynamoDB `TransactWriteItems` call, with a `stock >= :qty` condition on each item and `attribute_not_exists` on the bay. When a limited item sells out mid-checkout, the API answers `409 INSUFFICIENT_STOCK` and checkout offers to trim the order to what is left; when another order wins a bay, the server picks the next free one. Collecting an order frees its bay.
-- **The server sets the price.** Prices come from the catalogue and the race flag stored on the server. Client-sent prices and flags are ignored, and a test proves a client cannot claim a post-race discount during a red flag.
+- **The server sets the price.** Names and prices come from the catalogue and the race flag stored on the server. Client-sent names, prices and flags are ignored, an item ID that is not on the menu is refused, and a test proves a client cannot claim a post-race discount during a red flag.
 - **Kitchen options are validated.** A fan sends option IDs; only options the catalogue defines for that item are stored and shown to staff.
 - **Passes work without signal.** Each order gets an Ed25519-signed QR pass. The staff terminal verifies it on the device in about a millisecond and rejects replays.
-- **Secrets stay with their owner.** An order ID or ticket code never returns a PIN, QR payload or signature. The public tracker shows progress only.
+- **Secrets stay with their owner.** An order ID or ticket code never returns a PIN, QR payload or signature. The public tracker finds orders by ID only and shows progress only; order history is built from a fixed list of fields; and the table's key and index attributes (one of which spells out the PIN) never leave the data layer. Wrong collection PINs are counted in DynamoDB: after five for one order, that order accepts no PIN for 15 minutes.
 - **Offline first.** The app shell, menu, icons and fonts ship with the app and are cached by a service worker, so the app opens with no connection after one visit. Staff actions taken offline go into an outbox that flushes on reconnect.
 - **Fails closed.** No default staff PIN and no default signing key: if either is missing, the server refuses. With DynamoDB configured, a failed call returns an error rather than invented data.
 - **Infrastructure as code.** Terraform for DynamoDB, IAM, GitHub OIDC (no long-lived AWS keys in CI), a CloudWatch dashboard and alarm.
@@ -155,8 +155,10 @@ Shared pieces live in `frontend/src/components/ui/kit.tsx` and are described in 
 - Rate limiting is per client (by IP address) but counted in each server instance's memory, so on serverless it is best-effort, not exact.
 - Payment idempotency keys and the "points already awarded" check are stored in DynamoDB, so they hold across server instances. In local mode they live in memory.
 - The server's rewards history is still kept per instance.
-- A fan is identified by ticket code alone, and the collection PIN is four digits.
-- Tests run on the in-memory store. The DynamoDB code path is tested with a stubbed client, not against a real table.
+- A fan is identified by ticket code alone, and the collection PIN is four digits. Limiting wrong PINs to five per order per 15 minutes slows guessing; it does not make four digits a strong proof of ownership.
+- Staff share one PIN, sent with every staff request. Wrong PINs are rate limited per client but there is no lockout and no per-person sign-in yet.
+- The rate limiter takes the client address from `X-Forwarded-For`, which a caller can pad with its own entries.
+- Tests run on the in-memory store. The DynamoDB code path is tested with a stubbed client and a small in-test stand-in for the table, not against a real table.
 - The GitHub Actions deployment role can manage IAM more broadly than this project needs.
 
 ---
@@ -167,21 +169,23 @@ Unit, integration, crypto, concurrency and security tests run with Vitest; brows
 
 ```
 ✓ src/__tests__/geo.test.ts                    (24 tests)
+✓ src/__tests__/security.test.ts               (23 tests)
+✓ src/__tests__/api.test.ts                    (11 tests)
 ✓ src/__tests__/crypto.test.ts                 (11 tests)
 ✓ src/__tests__/secrets.test.ts                (11 tests)
 ✓ src/__tests__/pricing.test.ts                (10 tests)
-✓ src/__tests__/api.test.ts                    (11 tests)
 ✓ src/__tests__/v3Features.test.ts              (9 tests)
 ✓ src/__tests__/dbFailure.test.ts               (8 tests)
 ✓ src/__tests__/orderAccess.test.ts             (6 tests)
-✓ src/__tests__/lockers.test.ts                 (4 tests)
 ✓ src/lib/offline/__tests__/syncQueue.test.ts   (6 tests)
+✓ src/__tests__/lockers.test.ts                 (4 tests)
+✓ src/__tests__/sharedState.test.ts             (4 tests)
 
-Test Files  10 passed (10)
-     Tests  100 passed (100)
+Test Files  12 passed (12)
+     Tests  127 passed (127)
 ```
 
-Three suites guard the hardening work: `secrets.test.ts` (no PIN or key configured means requests are refused), `orderAccess.test.ts` (an order ID or ticket code never unlocks a PIN or pass) and `dbFailure.test.ts` (a failing DynamoDB returns an error, never invented data).
+Four suites guard the hardening work: `secrets.test.ts` (no PIN or key configured means requests are refused), `orderAccess.test.ts` (an order ID or ticket code never unlocks a PIN or pass), `dbFailure.test.ts` (a failing DynamoDB returns an error, never invented data) and `security.test.ts` (a PIN never finds an order on the public tracker, responses built from DynamoDB items carry no key attributes or secrets, items that are not on the menu are refused, and PIN guessing is limited).
 
 ### Suite Breakdown
 
@@ -295,7 +299,7 @@ Open [http://localhost:3000](http://localhost:3000) for the fan app or [http://l
 
 ### 6. Run Test Suites
 ```bash
-# Run all Vitest unit, security and concurrency suites (100 tests)
+# Run all Vitest unit, security and concurrency suites (127 tests)
 npm test
 
 # Run Playwright browser E2E suite against the production build (Mobile & Tablet Kiosk)
