@@ -115,8 +115,9 @@ export default function CheckoutScreen() {
 
       if (res.ok && data?.success && data.order) {
         // Payment is simulated: this marks the order as paid. It proves
-        // ownership with the order's PIN, exactly as a real provider callback
-        // would be tied to the order.
+        // ownership with the order's signed pass (and its PIN, for servers
+        // that only know the PIN), exactly as a real provider callback would
+        // be tied to the order.
         await fetch("/api/payment/checkout", {
           method: "POST",
           headers: { "Content-Type": "application/json", "Idempotency-Key": data.order.orderId },
@@ -125,6 +126,7 @@ export default function CheckoutScreen() {
             amount: data.order.total,
             method: "credit_card",
             pinCode: data.order.pinCode,
+            pass: data.order.qrPayload,
           }),
         }).catch(() => undefined);
 

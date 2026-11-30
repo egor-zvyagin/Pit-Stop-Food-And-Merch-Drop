@@ -5,7 +5,7 @@ import { Ed25519PassEngine, OrderPassPayload } from '@/lib/crypto/passEngine';
 import { PIT_STOPS } from '@/data/pitStopConstantData';
 import { CATALOG_BY_ID, resolveOptionLabels } from '@/data/catalog';
 import { calculateOrderPricing } from '@/lib/pricing';
-import { CreateOrderSchema } from '@/lib/validation/schemas';
+import { CreateOrderSchema, MAX_QUANTITY_PER_LINE } from '@/lib/validation/schemas';
 import { createRateLimiter } from '@/lib/validation/rateLimit';
 import { createRequestLogger, generateRequestId } from '@/lib/logger';
 import { validateVendorAuth } from '@/lib/auth/vendorAuth';
@@ -15,6 +15,7 @@ import { validateVendorAuth } from '@/lib/auth/vendorAuth';
 export const dynamic = 'force-dynamic';
 
 const rateLimiter = createRateLimiter('orders');
+const staffRateLimiter = createRateLimiter('vendor');
 
 /**
  * Generates an order ID adhering to canonical GP-2026-<6-character alphanumeric> format
@@ -24,9 +25,14 @@ function generateOrderId(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let randomPart = '';
   for (let i = 0; i < 6; i++) {
-    randomPart += chars.charAt(Math.floor(Math.random() * chars.length));
+    randomPart += chars.charAt(crypto.randomInt(chars.length));
   }
   return `GP-2026-${randomPart}`;
+}
+
+/** A 4-digit pickup PIN from the operating system's random source. */
+function randomPin(): string {
+  return String(crypto.randomInt(1000, 10000));
 }
 
 /**
@@ -34,13 +40,13 @@ function generateOrderId(): string {
  */
 async function generateUniquePin(): Promise<string> {
   for (let attempt = 0; attempt < 10; attempt++) {
-    const pin = String(Math.floor(1000 + Math.random() * 9000));
+    const pin = randomPin();
     const existing = await db.getOrderByPin(pin);
     if (!existing) {
       return pin;
     }
   }
-  return String(Math.floor(1000 + Math.random() * 9000));
+  return randomPin();
 }
 
 export async function POST(request: Request) {
@@ -83,37 +89,87 @@ export async function POST(request: Request) {
       stationId,
       isGroupOrder = false,
       seatNote,
-      ticketCode = 'GP-3820-X',
+      ticketCode,
       promoCode,
     } = parsed.data;
 
-    const chosenStationId = pickupStationId || stationId || 'M2';
+    // Every line must name an item on the menu. Nothing about an item is
+    // taken from the request: an unknown ID used to be named and priced by
+    // the caller and skipped the stock check.
+    const lines = items.map((i) => ({ ...i, catalogId: i.itemId || i.id || i.sku || '' }));
+    const unknownItems = lines.map((l) => l.catalogId).filter((id) => !CATALOG_BY_ID.has(id));
+    if (unknownItems.length > 0) {
+      logger.log({ status: 400, error: 'Unknown item ID' });
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'UNKNOWN_ITEM',
+          error: 'One or more items are not on the menu',
+          unknownItems: Array.from(new Set(unknownItems)).map((id) => id.slice(0, 64)),
+        },
+        { status: 400 }
+      );
+    }
+
+    // The pickup pod must be one that exists; there is no default pod.
+    const chosenStationId = (pickupStationId || stationId || '').toUpperCase();
+    const targetPod = PIT_STOPS.find((p) => p.id === chosenStationId);
+    if (!targetPod) {
+      logger.log({ status: 400, error: 'Unknown pickup pod' });
+      return NextResponse.json(
+        { success: false, code: 'UNKNOWN_STATION', error: 'Choose a pickup pod for this order' },
+        { status: 400 }
+      );
+    }
+
+    // The app sends one line per item and set of options. Lines that repeat
+    // the same item and options count as one line for the quantity limit, so
+    // twenty copies of a line cannot carry twenty times the limit.
+    const unitsPerLine = new Map<string, number>();
+    for (const l of lines) {
+      const key = `${l.catalogId}~${resolveOptionLabels(l.catalogId, l.options).join('+')}`;
+      unitsPerLine.set(key, (unitsPerLine.get(key) ?? 0) + l.quantity);
+    }
+    if (Array.from(unitsPerLine.values()).some((units) => units > MAX_QUANTITY_PER_LINE)) {
+      logger.log({ status: 400, error: 'Too many units of one item' });
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'TOO_MANY_UNITS',
+          error: `No more than ${MAX_QUANTITY_PER_LINE} of one item per order`,
+        },
+        { status: 400 }
+      );
+    }
 
     // 1. Authoritative pricing at the race flag the server holds. A flag sent
     // by the client is ignored, so nobody can claim a post-race discount
     // during a red flag.
     const activeCircuit = await db.getCircuitState();
-    const pricing = calculateOrderPricing(items, promoCode, activeCircuit);
+    const pricing = calculateOrderPricing(
+      lines.map((l) => ({ itemId: l.catalogId, quantity: l.quantity })),
+      promoCode,
+      activeCircuit
+    );
+    const voucherApplied = pricing.voucherDiscount > 0 || Boolean(pricing.freeItemApplied);
 
     // Standardize items with canonical catalog data
-    const canonicalItems: OrderItemRecord[] = items.map((i) => {
-      const rawId = i.itemId || i.id || i.sku || '';
-      const catItem = CATALOG_BY_ID.get(rawId);
+    const canonicalItems: OrderItemRecord[] = lines.map((l) => {
+      const catItem = CATALOG_BY_ID.get(l.catalogId)!;
       // Only options the catalogue defines for this item reach the kitchen.
-      const optionLabels = catItem ? resolveOptionLabels(catItem.id, i.options) : [];
+      const optionLabels = resolveOptionLabels(catItem.id, l.options);
       return {
-        itemId: catItem ? catItem.id : rawId,
-        name: catItem ? catItem.name : i.name || 'Concession Item',
-        quantity: i.quantity,
-        unitPrice: catItem ? catItem.price : i.unitPrice ?? 0,
-        sku: catItem ? catItem.id : rawId,
-        image: catItem ? catItem.image : i.image,
+        itemId: catItem.id,
+        name: catItem.name,
+        quantity: l.quantity,
+        unitPrice: catItem.price,
+        sku: catItem.id,
+        image: catItem.image,
         ...(optionLabels.length > 0 ? { options: optionLabels } : {}),
       };
     });
 
     // 2. Concession Pod lookup & Smart Locker Bay allocation (#01..#08)
-    const targetPod = PIT_STOPS.find((p) => p.id === chosenStationId) || PIT_STOPS[1]; // Default M2
     const pinCode = await generateUniquePin();
     const orderId = generateOrderId();
 
@@ -151,7 +207,8 @@ export async function POST(request: Request) {
       subtotal: pricing.subtotal,
       discountAmount: Number((pricing.dynamicYieldDiscount + pricing.voucherDiscount).toFixed(2)),
       discountRate: pricing.effectiveDiscountRate,
-      voucherCode: promoCode,
+      // Only a code that changed the price is kept on the order.
+      ...(voucherApplied && promoCode ? { voucherCode: promoCode.toUpperCase() } : {}),
       serviceFee: pricing.serviceFee,
       total: pricing.total,
       loyaltyPointsEarned: pricing.loyaltyPointsEarned,
@@ -169,10 +226,11 @@ export async function POST(request: Request) {
     };
 
     // 5. Atomic Stock Decrement & Order Creation (TransactWriteItems)
-    const itemQuantities: Record<string, number> = {};
+    const quantityById = new Map<string, number>();
     for (const item of canonicalItems) {
-      itemQuantities[item.itemId] = (itemQuantities[item.itemId] || 0) + item.quantity;
+      quantityById.set(item.itemId, (quantityById.get(item.itemId) ?? 0) + item.quantity);
     }
+    const itemQuantities = Object.fromEntries(quantityById);
 
     // The locker bay is claimed inside the same transaction. If another order
     // took the chosen bay a moment earlier, pick the next free one and retry.
@@ -244,6 +302,14 @@ export async function GET(request: Request) {
       { success: false, error: auth.error || 'Unauthorized: Missing or invalid X-Vendor-Pin' },
       { status: 401 }
     );
+  }
+
+  // The staff allowance is spent only by requests that carried the staff
+  // PIN, so traffic without it cannot use up what the terminals need.
+  const limit = staffRateLimiter.consume(request);
+  if (!limit.allowed && limit.response) {
+    logger.log({ status: 429, error: 'Rate limit exceeded' });
+    return limit.response;
   }
 
   try {

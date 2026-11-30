@@ -75,7 +75,9 @@ describe('Serverless API Integration Test Suite', () => {
     const emptyReq = new Request('http://localhost:3000/api/orders', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: [] }),
+      // Everything else about the order is valid, so the empty list is the
+      // only reason it can be refused.
+      body: JSON.stringify({ items: [], stationId: 'M2', ticketCode: 'GP-3820-X' }),
     });
 
     const res = await createOrderRoute(emptyReq);
@@ -83,6 +85,7 @@ describe('Serverless API Integration Test Suite', () => {
 
     const data = await res.json();
     expect(data.success).toBe(false);
+    expect(data.error).toBe('items: Order must contain at least one item');
   });
 
   it('POST /api/payment/checkout processes payment and supports idempotency', async () => {

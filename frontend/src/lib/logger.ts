@@ -55,6 +55,15 @@ export function createRequestLogger(opts: {
 }
 
 /**
+ * An order ID as it may appear in a log line. Staff can look an order up by
+ * its collection PIN in place of the ID, and a PIN must never be written to
+ * the logs, so anything that is not shaped like an order ID is masked.
+ */
+export function loggableOrderId(id: string): string {
+  return /^GP-[A-Z0-9-]{1,28}$/i.test(id) ? id.toUpperCase() : '[id]';
+}
+
+/**
  * Generates a short alphanumeric request ID for correlation.
  */
 export function generateRequestId(): string {

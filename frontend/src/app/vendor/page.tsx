@@ -128,6 +128,16 @@ export default function VendorTerminalPage() {
         );
         return;
       }
+      if (!res.ok) {
+        // Anything but a plain yes is not an unlock: the server has not
+        // confirmed this PIN.
+        setPinError(
+          res.status === 429
+            ? 'Too many requests from this terminal. Wait a moment and try again.'
+            : 'The server could not check the PIN just now. Try again in a moment.'
+        );
+        return;
+      }
     } catch {
       // Offline: unlock so passes can still be checked on this device. Any
       // queued updates are sent, and checked, once the connection returns.

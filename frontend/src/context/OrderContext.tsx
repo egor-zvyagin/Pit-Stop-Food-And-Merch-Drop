@@ -11,6 +11,7 @@ import React, {
 } from "react";
 
 import { CATALOG_ITEMS, CATALOG_BY_ID, resolveOptionLabels } from "@/data/catalog";
+import { isValidTicketCode, normaliseTicketCode } from "@/lib/ticketCode";
 import { PIT_STOPS, PitStop, PitStopId } from "@/data/pitStopConstantData";
 import { COLLECT_STATUS, CollectStatus } from "@/data/collectConstantData";
 import { TicketProfile } from "@/lib/types";
@@ -168,13 +169,16 @@ export function OrderProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     try {
       // 1. Ticket
-      const savedTicket = localStorage.getItem("ausgp_ticket_code");
-      const targetTicketCode = savedTicket || "GP-3820-X";
+      // A code saved by an older version may not have a shape the server
+      // accepts; such a device goes back to the sample ticket.
+      const savedTicket = normaliseTicketCode(localStorage.getItem("ausgp_ticket_code") ?? "");
+      const savedIsUsable = isValidTicketCode(savedTicket);
+      const targetTicketCode = savedIsUsable ? savedTicket : "GP-3820-X";
       // Reads browser storage after hydration: reading it during render would
       // make the server and client HTML differ.
       setActiveTicketCode(targetTicketCode);
 
-      const cachedProfile = localStorage.getItem("ausgp_ticket_profile");
+      const cachedProfile = savedIsUsable ? localStorage.getItem("ausgp_ticket_profile") : null;
       if (cachedProfile) {
         setTicketProfile(JSON.parse(cachedProfile));
       } else if (DEMO_TICKETS[targetTicketCode]) {
@@ -244,8 +248,10 @@ export function OrderProvider({ children }: { children: ReactNode }) {
 
   // Persist ticket changes
   const switchTicket = useCallback(async (code: string): Promise<boolean> => {
-    const trimmed = code.trim().toUpperCase();
-    if (!trimmed) return false;
+    const trimmed = normaliseTicketCode(code);
+    // The same shape rule the server applies, so a ticket the app accepts
+    // can always place an order.
+    if (!isValidTicketCode(trimmed)) return false;
 
     // Check demo tickets first
     if (DEMO_TICKETS[trimmed]) {

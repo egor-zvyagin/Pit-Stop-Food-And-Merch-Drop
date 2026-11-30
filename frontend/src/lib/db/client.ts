@@ -12,6 +12,7 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import { CATALOG_ITEMS } from '@/data/catalog';
 import { PIT_STOPS } from '@/data/pitStopConstantData';
+import { normaliseTicketCode } from '@/lib/ticketCode';
 import {
   CatalogItem,
   OrderRecord,
@@ -69,6 +70,8 @@ function createInMemoryStore() {
     idempotency: new Map<string, { statusCode: number; payload: Record<string, unknown> }>(),
     /** Locker claims: "<stationId>#<bay>" -> orderId. Mirrors LOCKER# items. */
     lockerClaims: new Map<string, string>(),
+    /** Failed-attempt counters per window. Mirrors ATTEMPTS# items. */
+    attempts: new Map<string, { count: number; endsAt: number }>(),
     circuitState: null as CircuitState | null,
     initialized: false,
   };
@@ -78,6 +81,9 @@ const storeHolder = globalThis as typeof globalThis & {
   __pitstopInMemoryStore?: ReturnType<typeof createInMemoryStore>;
 };
 const inMemoryStore = (storeHolder.__pitstopInMemoryStore ??= createInMemoryStore());
+// A store created by an older copy of this module (hot reload in development)
+// may predate fields added since.
+inMemoryStore.attempts ??= new Map();
 
 // --- Circuit Flag Rules ---
 export const CIRCUIT_FLAG_RULES: Record<CircuitFlag, Omit<CircuitState, 'flag' | 'updatedAt' | 'updatedBy'>> = {
@@ -135,11 +141,60 @@ function lockerClaimKey(stationId: string, bay: string) {
   return { PK: `LOCKER#${stationId}#${bay}`, SK: 'CLAIM' };
 }
 
+/**
+ * Table and index key attributes (PK, SK, GSI1PK, GSI2SK and so on).
+ *
+ * They are storage details and never leave this module. This is a security
+ * rule, not tidiness: an order's GSI2PK is "PIN#<collection PIN>", so a
+ * stored item passed straight to a response would hand out the PIN.
+ */
+const KEY_ATTRIBUTE = /^(PK|SK|GSI\d+(PK|SK))$/;
+
+function fromItem<T>(item: Record<string, unknown> | undefined): T | undefined {
+  if (!item) return undefined;
+  const record: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(item)) {
+    if (!KEY_ATTRIBUTE.test(name)) record[name] = value;
+  }
+  return record as T;
+}
+
+function fromItems<T>(items: Record<string, unknown>[] | undefined): T[] {
+  return (items ?? []).map((item) => fromItem<T>(item) as T);
+}
+
+export interface AttemptState {
+  /** Failed attempts counted in the current window. */
+  count: number;
+  /** Seconds until the current window ends and the count starts again. */
+  retryAfterSecs: number;
+  /** Identifies the window, so a counted attempt can be forgiven. */
+  windowKey: string;
+}
+
+export interface CountedAttempt extends AttemptState {
+  /** False when the window was already at its limit, so nothing was counted. */
+  counted: boolean;
+}
+
+function attemptWindow(scope: string, id: string, windowSecs: number) {
+  const now = Math.floor(Date.now() / 1000);
+  const index = Math.floor(now / windowSecs);
+  const endsAt = (index + 1) * windowSecs;
+  return {
+    windowKey: `${scope}#${id}#${index}`,
+    endsAt,
+    retryAfterSecs: Math.max(1, endsAt - now),
+  };
+}
+
 function initInMemoryDefaults() {
   if (inMemoryStore.initialized) return;
 
   CATALOG_ITEMS.forEach((item) => {
-    inMemoryStore.items.set(item.id, item);
+    // A copy: stock changes in the store must not write through to the
+    // catalogue that pricing and validation read.
+    inMemoryStore.items.set(item.id, { ...item });
   });
 
   PIT_STOPS.forEach((stop) => {
@@ -391,7 +446,7 @@ export const db = {
           })
         );
         if (result.Items && result.Items.length > 0) {
-          return result.Items as CatalogItem[];
+          return fromItems<CatalogItem>(result.Items);
         }
       } catch (err) {
         dbFailure('getItems', err);
@@ -410,7 +465,7 @@ export const db = {
             Key: { PK: `ITEM#${id}`, SK: 'METADATA' },
           })
         );
-        if (result.Item) return result.Item as CatalogItem;
+        if (result.Item) return fromItem<CatalogItem>(result.Item);
       } catch (err) {
         dbFailure('getItemById', err);
       }
@@ -440,7 +495,7 @@ export const db = {
             Item: {
               PK: `ORDER#${fullOrder.orderId}`,
               SK: 'METADATA',
-              GSI1PK: `TICKET#${fullOrder.ticketCode}`,
+              GSI1PK: `TICKET#${normaliseTicketCode(fullOrder.ticketCode)}`,
               GSI1SK: `ORDER#${fullOrder.orderId}`,
               GSI2PK: `PIN#${fullOrder.pinCode}`,
               GSI2SK: `ORDER#${fullOrder.orderId}`,
@@ -472,7 +527,7 @@ export const db = {
             ConsistentRead: true,
           })
         );
-        return result.Item as OrderRecord | undefined;
+        return fromItem<OrderRecord>(result.Item);
       } catch (err) {
         dbFailure('getOrderById', err);
       }
@@ -507,7 +562,7 @@ export const db = {
           })
         );
         if (result.Items && result.Items.length > 0) {
-          return result.Items[0] as OrderRecord;
+          return fromItem<OrderRecord>(result.Items[0]);
         }
       } catch (gsiErr) {
         console.warn('GSI2 query failed, falling back to ScanCommand:', gsiErr);
@@ -523,7 +578,7 @@ export const db = {
             })
           );
           if (scanResult.Items && scanResult.Items.length > 0) {
-            return scanResult.Items[0] as OrderRecord;
+            return fromItem<OrderRecord>(scanResult.Items[0]);
           }
         } catch (scanErr) {
           dbFailure('getOrderByPin', scanErr);
@@ -624,7 +679,7 @@ export const db = {
             },
           })
         );
-        return (result.Items ?? []) as OrderRecord[];
+        return fromItems<OrderRecord>(result.Items);
       } catch (err) {
         dbFailure('getAllOrders', err);
       }
@@ -649,7 +704,7 @@ export const db = {
               },
             })
           );
-          return (result.Items ?? []) as OrderRecord[];
+          return fromItems<OrderRecord>(result.Items);
         } catch (err) {
           dbFailure('getOrders', err);
         }
@@ -703,7 +758,7 @@ export const db = {
           })
         );
         if (result.Items && result.Items.length > 0) {
-          return result.Items as StationRecord[];
+          return fromItems<StationRecord>(result.Items);
         }
       } catch (err) {
         dbFailure('getStations', err);
@@ -745,7 +800,7 @@ export const db = {
             Key: { PK: `TICKET#${clean}`, SK: 'PROFILE' },
           })
         );
-        if (result.Item) return result.Item as TicketProfile;
+        if (result.Item) return fromItem<TicketProfile>(result.Item);
       } catch (err) {
         dbFailure('getTicket', err);
       }
@@ -771,7 +826,8 @@ export const db = {
         loyaltyTier: 'Race Fan',
         loyaltyPoints: 500,
       };
-      inMemoryStore.tickets.set(clean, generated);
+      // Not kept in memory: anyone can ask about any code, and a profile is
+      // stored (by saveTicket) only once it earns or spends points.
       return generated;
     }
 
@@ -1046,6 +1102,114 @@ export const db = {
     inMemoryStore.ticketHistory.set(ticketCode, history);
   },
 
+  // --- FAILED-ATTEMPT COUNTERS ---
+  /**
+   * How many failed attempts (for example wrong collection PINs for one
+   * order) were counted in the current window. Windows are fixed and
+   * `windowSecs` long. The count is stored in the database, so it holds
+   * across server instances.
+   */
+  async peekAttempts(scope: string, id: string, windowSecs: number): Promise<AttemptState> {
+    const { windowKey, retryAfterSecs } = attemptWindow(scope, id, windowSecs);
+    const client = getDocClient();
+    if (client) {
+      try {
+        const res = await client.send(
+          new GetCommand({
+            TableName: TABLE_NAME,
+            Key: { PK: `ATTEMPTS#${windowKey}`, SK: 'COUNT' },
+            ConsistentRead: true,
+          })
+        );
+        return { count: Number(res.Item?.failures ?? 0), retryAfterSecs, windowKey };
+      } catch (err) {
+        dbFailure('peekAttempts', err);
+      }
+    }
+    return { count: inMemoryStore.attempts.get(windowKey)?.count ?? 0, retryAfterSecs, windowKey };
+  },
+
+  /**
+   * Counts one attempt, unless the current window already holds `limit` of
+   * them. Callers count before they compare a secret and hand a correct
+   * attempt back with forgiveAttempt, so a burst of parallel guesses can
+   * never have more than `limit` comparisons in flight.
+   *
+   * The check and the increment are one conditional write: nothing is
+   * counted once the limit is reached.
+   */
+  async countAttempt(scope: string, id: string, windowSecs: number, limit: number): Promise<CountedAttempt> {
+    const { windowKey, endsAt, retryAfterSecs } = attemptWindow(scope, id, windowSecs);
+    const client = getDocClient();
+    if (client) {
+      try {
+        const res = await client.send(
+          new UpdateCommand({
+            TableName: TABLE_NAME,
+            Key: { PK: `ATTEMPTS#${windowKey}`, SK: 'COUNT' },
+            // The item removes itself an hour after its window ends.
+            UpdateExpression: 'ADD #failures :one SET #ttl = if_not_exists(#ttl, :ttl)',
+            ConditionExpression: 'attribute_not_exists(#failures) OR #failures < :limit',
+            ExpressionAttributeNames: { '#failures': 'failures', '#ttl': 'ttl' },
+            ExpressionAttributeValues: { ':one': 1, ':ttl': endsAt + 3600, ':limit': limit },
+            ReturnValues: 'UPDATED_NEW',
+          })
+        );
+        const count = Number(res.Attributes?.failures);
+        if (!Number.isFinite(count)) {
+          // Without the new total the limit cannot be enforced: fail closed.
+          throw new Error('UpdateItem returned no count');
+        }
+        return { counted: true, count, retryAfterSecs, windowKey };
+      } catch (err) {
+        if (err instanceof Error && err.name === 'ConditionalCheckFailedException') {
+          return { counted: false, count: limit, retryAfterSecs, windowKey };
+        }
+        dbFailure('countAttempt', err);
+      }
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    if (inMemoryStore.attempts.size > 1000) {
+      for (const [key, entry] of Array.from(inMemoryStore.attempts)) {
+        if (entry.endsAt <= now) inMemoryStore.attempts.delete(key);
+      }
+    }
+    const entry = inMemoryStore.attempts.get(windowKey) ?? { count: 0, endsAt };
+    if (entry.count >= limit) {
+      return { counted: false, count: entry.count, retryAfterSecs, windowKey };
+    }
+    entry.count += 1;
+    inMemoryStore.attempts.set(windowKey, entry);
+    return { counted: true, count: entry.count, retryAfterSecs, windowKey };
+  },
+
+  /** Hands back an attempt counted by countAttempt that turned out to be correct. */
+  async forgiveAttempt(windowKey: string): Promise<void> {
+    const client = getDocClient();
+    if (client) {
+      try {
+        await client.send(
+          new UpdateCommand({
+            TableName: TABLE_NAME,
+            Key: { PK: `ATTEMPTS#${windowKey}`, SK: 'COUNT' },
+            UpdateExpression: 'ADD #failures :minusOne',
+            ConditionExpression: '#failures > :zero',
+            ExpressionAttributeNames: { '#failures': 'failures' },
+            ExpressionAttributeValues: { ':minusOne': -1, ':zero': 0 },
+          })
+        );
+      } catch (err) {
+        if (!(err instanceof Error && err.name === 'ConditionalCheckFailedException')) {
+          dbFailure('forgiveAttempt', err);
+        }
+      }
+      return;
+    }
+    const entry = inMemoryStore.attempts.get(windowKey);
+    if (entry && entry.count > 0) entry.count -= 1;
+  },
+
   // --- IDEMPOTENCY KEYS ---
   /** The response saved for an idempotency key, if this request was seen before. */
   async getIdempotentResponse(
@@ -1164,7 +1328,7 @@ export const db = {
           Item: {
             PK: `ORDER#${fullOrder.orderId}`,
             SK: 'METADATA',
-            GSI1PK: `TICKET#${fullOrder.ticketCode}`,
+            GSI1PK: `TICKET#${normaliseTicketCode(fullOrder.ticketCode)}`,
             GSI1SK: `ORDER#${fullOrder.orderId}`,
             GSI2PK: `PIN#${fullOrder.pinCode}`,
             GSI2SK: `ORDER#${fullOrder.orderId}`,
@@ -1337,8 +1501,9 @@ export const db = {
           })
         );
         if (result.Item) {
-          inMemoryStore.circuitState = result.Item as CircuitState;
-          return result.Item as CircuitState;
+          const state = fromItem<CircuitState>(result.Item) as CircuitState;
+          inMemoryStore.circuitState = state;
+          return state;
         }
       } catch (err) {
         dbFailure('getCircuitState', err);
@@ -1510,10 +1675,11 @@ export const db = {
             IndexName: 'GSI1',
             KeyConditionExpression: 'GSI1PK = :tpk',
             ExpressionAttributeValues: { ':tpk': `TICKET#${cleanTicket}` },
-            ScanIndexForward: false, // newest first
           })
         );
-        return (result.Items ?? []) as OrderRecord[];
+        // The index is sorted by order ID, which is random, so put the
+        // newest first here.
+        return fromItems<OrderRecord>(result.Items).sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1));
       } catch (err) {
         dbFailure('getOrdersByTicket', err);
       }

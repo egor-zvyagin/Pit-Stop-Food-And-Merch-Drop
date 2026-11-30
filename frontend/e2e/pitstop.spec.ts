@@ -7,10 +7,12 @@ import { E2E_VENDOR_PIN } from './testEnv';
  * 1. Fan flow: menu, item options, cart, checkout with a group note, the
  *    pickup board with PIN, the public tracker (which must not expose the
  *    PIN or QR payload) and past orders.
- * 2. Pickup map: location simulation and pod list.
- * 3. Staff terminal: PIN check, locker grid, race control and the offline
+ * 2. Paying and collecting with the signed pass, with the order's PIN
+ *    attempts used up by someone else.
+ * 3. Pickup map: location simulation and pod list.
+ * 4. Staff terminal: PIN check, locker grid, race control and the offline
  *    outbox.
- * 4. Offline app shell.
+ * 5. Offline app shell.
  */
 
 test.describe('Fan ordering flow', () => {
@@ -78,6 +80,56 @@ test.describe('Fan ordering flow', () => {
     await expect(page.getByText(new RegExp(`ref ${orderId}`))).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
+  });
+
+  test('pays and collects with the signed pass, even when the order\'s PIN attempts are used up', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Add Volt energy drink' }).click();
+    await page.getByRole('button', { name: /Your order, 1 item/ }).click();
+    await page.getByRole('dialog', { name: 'Your order' }).getByRole('link', { name: /Go to checkout/ }).click();
+    await expect(page).toHaveURL(/\/checkout/);
+
+    // Checkout proves ownership to the payment endpoint with the signed pass.
+    const payment = page.waitForResponse((r) => r.url().includes('/api/payment/checkout'));
+    await page.getByRole('button', { name: /Place order/ }).click();
+    const paid = await payment;
+    expect(paid.status()).toBe(200);
+    expect(JSON.parse(paid.request().postData() ?? '{}').pass).toMatch(/^AGPC1\./);
+
+    await expect(page).toHaveURL(/\/collect/);
+    const refText = await page.getByText(/Ref GP-2026-[A-Z0-9]{6}/).first().textContent();
+    const orderId = refText?.match(/GP-2026-[A-Z0-9]{6}/)?.[0];
+    expect(orderId).toBeTruthy();
+
+    // Someone who only has the order ID sends five wrong PINs: the PIN is
+    // now refused for this order, right or wrong.
+    for (let i = 0; i < 5; i++) {
+      await page.request.get(`/api/orders/${orderId}/status`, { headers: { 'X-Order-Pin': '0000' } });
+    }
+    const pinRefused = await page.request.patch(`/api/orders/${orderId}/status`, {
+      data: { status: 'COMPLETED', pinCode: '0000' },
+    });
+    expect(pinRefused.status()).toBe(429);
+
+    // Staff mark the order ready and the fan's screen picks that up.
+    const ready = await page.request.patch(`/api/orders/${orderId}/status`, {
+      headers: { 'X-Vendor-Pin': E2E_VENDOR_PIN },
+      data: { status: 'READY_FOR_PICKUP' },
+    });
+    expect(ready.status()).toBe(200);
+
+    // The phone that placed the order can still collect it.
+    const collectButton = page.getByRole('button', { name: 'I have collected my order' });
+    await expect(collectButton).toBeVisible({ timeout: 20000 });
+    const collected = page.waitForResponse(
+      (r) => r.url().includes(`/api/orders/${orderId}/status`) && r.request().method() === 'PATCH'
+    );
+    await collectButton.click();
+    expect((await collected).status()).toBe(200);
+    await expect(page.getByRole('button', { name: 'Order again' })).toBeVisible();
+
+    const after = await (await page.request.get(`/api/orders/${orderId}/status`)).json();
+    expect(after.data.status).toBe('COMPLETED');
   });
 
   test('pickup map ranks pods and can simulate a trackside location', async ({ page }) => {

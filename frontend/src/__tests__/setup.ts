@@ -8,6 +8,15 @@ process.env.VENDOR_ACCESS_PIN = TEST_VENDOR_PIN;
 // Tests always run on the in-memory store and can never reach a real table.
 process.env.USE_LOCAL_STORAGE = 'true';
 
+// Belt and braces for tests that switch to the DynamoDB code path: a client
+// that is not replaced by a stub can only reach a closed local port, with
+// credentials that are not credentials.
+process.env.AWS_ENDPOINT_URL_DYNAMODB = 'http://127.0.0.1:9';
+process.env.AWS_ACCESS_KEY_ID = 'test';
+process.env.AWS_SECRET_ACCESS_KEY = 'test';
+delete process.env.AWS_SESSION_TOKEN;
+delete process.env.AWS_PROFILE;
+
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 process.env.ED25519_PRIVATE_KEY_BASE64 = privateKey
   .export({ type: 'pkcs8', format: 'der' })

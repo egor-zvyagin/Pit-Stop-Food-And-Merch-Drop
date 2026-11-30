@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db/client';
-import { withoutOrderSecrets } from '@/lib/auth/orderAccess';
+import { toHistoryOrder } from '@/lib/auth/orderAccess';
+import { TicketCodeSchema } from '@/lib/validation/schemas';
 import { createRateLimiter } from '@/lib/validation/rateLimit';
 import { createRequestLogger, generateRequestId } from '@/lib/logger';
 
@@ -22,20 +23,28 @@ export async function GET(request: Request) {
   }
 
   try {
-    let ticketCode = 'GP-3820-X';
+    let rawTicket: string | null = null;
     try {
-      const url = new URL(request.url);
-      const queryTicket = url.searchParams.get('ticketCode');
-      if (queryTicket && queryTicket.trim()) {
-        ticketCode = queryTicket.trim();
-      }
+      rawTicket = new URL(request.url).searchParams.get('ticketCode');
     } catch {
-      ticketCode = 'GP-3820-X';
+      rawTicket = null;
     }
 
+    // There is no default ticket: without a valid code there is no history.
+    const parsedTicket = TicketCodeSchema.safeParse(rawTicket ?? '');
+    if (!parsedTicket.success) {
+      logger.log({ status: 400, error: 'Missing or invalid ticketCode' });
+      return NextResponse.json(
+        { success: false, error: 'A ticket code is required, for example ?ticketCode=GP-1234-X' },
+        { status: 400 }
+      );
+    }
+    const ticketCode = parsedTicket.data;
+
     // A ticket code is printed on the ticket and is easy to guess, so the
-    // history never includes collection PINs or signed passes.
-    const orders = (await db.getOrdersByTicket(ticketCode)).map(withoutOrderSecrets);
+    // history is built from a short list of named fields: never a collection
+    // PIN, a signed pass or anything else a stored record happens to hold.
+    const orders = (await db.getOrdersByTicket(ticketCode)).map(toHistoryOrder);
 
     logger.log({ status: 200, dbOp: 'getOrdersByTicket' });
     return NextResponse.json({
