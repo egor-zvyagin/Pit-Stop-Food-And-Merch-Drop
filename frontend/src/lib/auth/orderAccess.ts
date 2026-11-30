@@ -17,13 +17,15 @@ export type OrderAccess = 'vendor' | 'owner' | 'public';
 export const ORDER_SECRET_FIELDS = ['pinCode', 'qrPayload', 'signatureBase64'] as const;
 
 /**
- * A collection PIN has only 9,000 values, so guesses are counted per order:
- * after this many wrong PINs the order accepts no PIN at all until the
- * window ends. Staff are not affected; they use the staff PIN.
+ * A collection PIN has only 9,000 values, so guesses are counted per order
+ * in fixed 15-minute windows: once five wrong PINs are counted, the order
+ * accepts no PIN until the window ends. Staff are not affected (they use the
+ * staff PIN), and neither is an owner who proves ownership with the order's
+ * signed pass, which cannot be guessed.
  */
 export const ORDER_PIN_MAX_FAILURES = 5;
 export const ORDER_PIN_WINDOW_SECS = 15 * 60;
-const ORDER_PIN_SCOPE = 'ORDERPIN';
+export const ORDER_PIN_SCOPE = 'ORDERPIN';
 
 export function isVendorRequest(request: Request): boolean {
   return validateVendorAuth(request).authenticated;
@@ -31,6 +33,18 @@ export function isVendorRequest(request: Request): boolean {
 
 export function orderPinFromRequest(request: Request, bodyPin?: string | null): string {
   return (request.headers.get('x-order-pin') || bodyPin || '').trim();
+}
+
+/** The signed pass, from the X-Order-Pass header or the request body. */
+export function orderPassFromRequest(request: Request, bodyPass?: string | null): string {
+  return (request.headers.get('x-order-pass') || bodyPass || '').trim();
+}
+
+export interface OrderProof {
+  /** Collection PIN sent in the request body, if any. */
+  pin?: string | null;
+  /** Signed pass sent in the request body, if any. */
+  pass?: string | null;
 }
 
 export interface OrderAccessResult {
@@ -44,47 +58,62 @@ export interface OrderAccessResult {
 /**
  * Decides what the caller may see or do with this order.
  *
- * A supplied collection PIN is only compared while the order is under its
- * limit of wrong guesses. Each comparison is counted first and handed back
- * when the PIN was right, so parallel guesses cannot outrun the limit.
+ * An owner proves ownership with either of the two things returned when the
+ * order was placed:
+ * - the signed pass. It is long and random, so it is simply compared.
+ * - the 4-digit collection PIN. Guessable, so each comparison is counted
+ *   first, in one conditional write that refuses once the order is at its
+ *   limit, and handed back when the PIN was right. Parallel guesses cannot
+ *   outrun the limit, and a locked order is neither compared nor counted.
  *
  * Pass `isVendor` when the route has already checked the staff PIN.
  */
 export async function resolveOrderAccess(
   request: Request,
-  order: { orderId: string; pinCode?: string },
-  bodyPin?: string | null,
+  order: { orderId: string; pinCode?: string; qrPayload?: string },
+  proof: OrderProof = {},
   isVendor: boolean = isVendorRequest(request)
 ): Promise<OrderAccessResult> {
   if (isVendor) {
     return { access: 'vendor', pinLocked: false };
   }
 
-  const suppliedPin = orderPinFromRequest(request, bodyPin);
+  const suppliedPass = orderPassFromRequest(request, proof.pass);
+  if (suppliedPass && order.qrPayload && safeEqual(suppliedPass, String(order.qrPayload))) {
+    return { access: 'owner', pinLocked: false };
+  }
+
+  const suppliedPin = orderPinFromRequest(request, proof.pin);
   if (!suppliedPin || !order.pinCode) {
     return { access: 'public', pinLocked: false };
   }
 
-  const before = await db.peekAttempts(ORDER_PIN_SCOPE, order.orderId, ORDER_PIN_WINDOW_SECS);
-  if (before.count >= ORDER_PIN_MAX_FAILURES) {
-    return { access: 'public', pinLocked: true, retryAfterSecs: before.retryAfterSecs };
-  }
-
-  const counted = await db.countAttempt(ORDER_PIN_SCOPE, order.orderId, ORDER_PIN_WINDOW_SECS);
-  if (counted.count > ORDER_PIN_MAX_FAILURES) {
-    return { access: 'public', pinLocked: true, retryAfterSecs: counted.retryAfterSecs };
+  const attempt = await db.countAttempt(
+    ORDER_PIN_SCOPE,
+    order.orderId,
+    ORDER_PIN_WINDOW_SECS,
+    ORDER_PIN_MAX_FAILURES
+  );
+  if (!attempt.counted) {
+    return { access: 'public', pinLocked: true, retryAfterSecs: attempt.retryAfterSecs };
   }
 
   if (safeEqual(suppliedPin, String(order.pinCode))) {
-    await db.forgiveAttempt(counted.windowKey);
+    try {
+      await db.forgiveAttempt(attempt.windowKey);
+    } catch (err) {
+      // The PIN was right. Failing to hand the attempt back leaves one count
+      // too many for this window; that is no reason to refuse the owner.
+      console.error('[order-access] could not hand back a correct PIN attempt:', err);
+    }
     return { access: 'owner', pinLocked: false };
   }
 
-  const pinLocked = counted.count >= ORDER_PIN_MAX_FAILURES;
+  const pinLocked = attempt.count >= ORDER_PIN_MAX_FAILURES;
   return {
     access: 'public',
     pinLocked,
-    ...(pinLocked ? { retryAfterSecs: counted.retryAfterSecs } : {}),
+    ...(pinLocked ? { retryAfterSecs: attempt.retryAfterSecs } : {}),
   };
 }
 
@@ -94,8 +123,7 @@ export async function resolveOrderAccess(
  *
  * Built field by field on purpose. A ticket code is printed on the ticket and
  * easy to guess, so nothing reaches this view unless it is named here: no
- * collection PIN, no signed pass, no seat note, and nothing a stored record
- * may gain later.
+ * collection PIN, no signed pass, and nothing a stored record may gain later.
  */
 export function toHistoryOrder(order: OrderRecord): HistoryOrder {
   return {

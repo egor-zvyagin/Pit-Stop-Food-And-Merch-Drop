@@ -4,6 +4,7 @@ import { FormEvent, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useOrder, DEMO_TICKETS } from "@/context/OrderContext";
+import { TICKET_CODE_RULE } from "@/lib/ticketCode";
 import { useDemoMode } from "@/components/DemoProvider";
 import { useRewards } from "@/components/reward/RewardsProvider";
 import { Button, Sheet, Switch } from "@/components/ui/kit";
@@ -29,7 +30,7 @@ export default function AccountSheet() {
     setBusy(true);
     const ok = await switchTicket(next);
     setBusy(false);
-    setMessage(ok ? `Now using ticket ${next.toUpperCase()}` : "That ticket code was not recognised.");
+    setMessage(ok ? `Now using ticket ${next.toUpperCase()}` : `That code cannot be used. ${TICKET_CODE_RULE}.`);
     if (ok) setCode("");
   }
 

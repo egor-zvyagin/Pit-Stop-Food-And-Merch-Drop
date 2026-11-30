@@ -23,10 +23,15 @@ export default function OrderHistory({ ticketCode }: { ticketCode: string }) {
   const { addToCart, setSelectedPitStopId } = useOrder();
   const [orders, setOrders] = useState<HistoryOrder[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const [refused, setRefused] = useState(false);
 
   const fetchHistory = useCallback(async () => {
     try {
       const res = await fetch(`/api/orders/history?ticketCode=${encodeURIComponent(ticketCode)}`, { cache: "no-store" });
+      // 400: the server does not accept this ticket code. Trying again
+      // cannot help, so say that instead of "you may be offline".
+      setRefused(res.status === 400);
+      if (res.status === 400) return;
       if (!res.ok) throw new Error(String(res.status));
       const json = await res.json();
       setOrders((json.orders || json.data || []) as HistoryOrder[]);
@@ -58,6 +63,14 @@ export default function OrderHistory({ ticketCode }: { ticketCode: string }) {
       setSelectedPitStopId(order.pickupStationId as PitStopId);
     }
     router.push("/checkout");
+  }
+
+  if (refused) {
+    return (
+      <Notice tone="caution" title="Past orders are not available for this ticket">
+        Ticket {ticketCode} is not a code the server accepts. Change it under Your ticket to see past orders.
+      </Notice>
+    );
   }
 
   if (failed) {

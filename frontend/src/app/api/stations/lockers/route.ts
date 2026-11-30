@@ -14,14 +14,7 @@ export async function GET(request: Request) {
   const requestId = generateRequestId();
   const logger = createRequestLogger({ requestId, route: '/api/stations/lockers', method: 'GET' });
 
-  // 1. Rate limiting comes before the PIN check, so wrong PINs are limited too.
-  const limit = rateLimiter.consume(request);
-  if (!limit.allowed && limit.response) {
-    logger.log({ status: 429, error: 'Rate limit exceeded' });
-    return limit.response;
-  }
-
-  // 2. Authenticate with X-Vendor-Pin
+  // 1. Authenticate with X-Vendor-Pin
   const auth = validateVendorAuth(request);
   if (!auth.authenticated) {
     logger.log({ status: 401, error: auth.error });
@@ -29,6 +22,13 @@ export async function GET(request: Request) {
       { success: false, error: auth.error || 'Unauthorized: Missing or invalid X-Vendor-Pin header' },
       { status: 401 }
     );
+  }
+
+  // 2. Rate Limiting
+  const limit = rateLimiter.consume(request);
+  if (!limit.allowed && limit.response) {
+    logger.log({ status: 429, error: 'Rate limit exceeded' });
+    return limit.response;
   }
 
   try {

@@ -11,7 +11,9 @@ import { createRequestLogger, generateRequestId, loggableOrderId } from '@/lib/l
 export const dynamic = 'force-dynamic';
 
 const rateLimiter = createRateLimiter('vendor');
-const readRateLimiter = createRateLimiter('standard');
+// Every fan with an order in progress polls this route, and many of them can
+// share one network address, so it has the larger allowance.
+const readRateLimiter = createRateLimiter('polling');
 
 /** 429 for an order that has had too many wrong collection PINs. */
 function pinLockedResponse(retryAfterSecs = 60) {
@@ -65,7 +67,7 @@ export async function GET(
 
     // A wrong collection PIN, or one sent while the order is locked after too
     // many wrong PINs, is answered exactly like no PIN: the public view.
-    const { access, pinLocked } = await resolveOrderAccess(request, order, undefined, vendor);
+    const { access, pinLocked } = await resolveOrderAccess(request, order, {}, vendor);
     const circuit = await db.getCircuitState();
 
     // What anyone holding the order ID may see: enough to follow progress.
@@ -170,7 +172,7 @@ export async function PATCH(
       );
     }
 
-    const { status: targetStatus, pinCode: bodyPin } = parsed.data;
+    const { status: targetStatus, pinCode: bodyPin, pass: bodyPass } = parsed.data;
 
     // Check X-Vendor-Pin authentication header
     const auth = validateVendorAuth(request);
@@ -188,11 +190,11 @@ export async function PATCH(
     }
 
     // Without the staff PIN, the only change allowed is a fan collecting their
-    // own order, proven by that order's collection PIN.
+    // own order, proven by that order's signed pass or its collection PIN.
     if (!auth.authenticated) {
       const fan =
         targetStatus === 'COMPLETED'
-          ? await resolveOrderAccess(request, existing, bodyPin, false)
+          ? await resolveOrderAccess(request, existing, { pin: bodyPin, pass: bodyPass }, false)
           : { access: 'public' as const, pinLocked: false, retryAfterSecs: undefined };
 
       if (fan.pinLocked) {
@@ -209,7 +211,7 @@ export async function PATCH(
             success: false,
             error: auth.misconfigured
               ? auth.error
-              : 'Unauthorized: a valid staff PIN, or this order\'s collection PIN, is required',
+              : 'Unauthorized: a valid staff PIN, or this order\'s pass or collection PIN, is required',
           },
           { status: 401 }
         );

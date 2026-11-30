@@ -12,6 +12,7 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import { CATALOG_ITEMS } from '@/data/catalog';
 import { PIT_STOPS } from '@/data/pitStopConstantData';
+import { normaliseTicketCode } from '@/lib/ticketCode';
 import {
   CatalogItem,
   OrderRecord,
@@ -162,11 +163,6 @@ function fromItems<T>(items: Record<string, unknown>[] | undefined): T[] {
   return (items ?? []).map((item) => fromItem<T>(item) as T);
 }
 
-/** Ticket codes are compared and indexed in one form: trimmed, upper case. */
-export function normaliseTicketCode(ticketCode: string): string {
-  return ticketCode.trim().toUpperCase();
-}
-
 export interface AttemptState {
   /** Failed attempts counted in the current window. */
   count: number;
@@ -174,6 +170,11 @@ export interface AttemptState {
   retryAfterSecs: number;
   /** Identifies the window, so a counted attempt can be forgiven. */
   windowKey: string;
+}
+
+export interface CountedAttempt extends AttemptState {
+  /** False when the window was already at its limit, so nothing was counted. */
+  counted: boolean;
 }
 
 function attemptWindow(scope: string, id: string, windowSecs: number) {
@@ -191,7 +192,9 @@ function initInMemoryDefaults() {
   if (inMemoryStore.initialized) return;
 
   CATALOG_ITEMS.forEach((item) => {
-    inMemoryStore.items.set(item.id, item);
+    // A copy: stock changes in the store must not write through to the
+    // catalogue that pricing and validation read.
+    inMemoryStore.items.set(item.id, { ...item });
   });
 
   PIT_STOPS.forEach((stop) => {
@@ -1127,12 +1130,15 @@ export const db = {
   },
 
   /**
-   * Counts one attempt and returns the new total. The count is taken before
-   * the secret is compared, so a burst of parallel guesses cannot all slip
-   * through on a stale read; a correct attempt is handed back with
-   * forgiveAttempt.
+   * Counts one attempt, unless the current window already holds `limit` of
+   * them. Callers count before they compare a secret and hand a correct
+   * attempt back with forgiveAttempt, so a burst of parallel guesses can
+   * never have more than `limit` comparisons in flight.
+   *
+   * The check and the increment are one conditional write: nothing is
+   * counted once the limit is reached.
    */
-  async countAttempt(scope: string, id: string, windowSecs: number): Promise<AttemptState> {
+  async countAttempt(scope: string, id: string, windowSecs: number, limit: number): Promise<CountedAttempt> {
     const { windowKey, endsAt, retryAfterSecs } = attemptWindow(scope, id, windowSecs);
     const client = getDocClient();
     if (client) {
@@ -1143,13 +1149,22 @@ export const db = {
             Key: { PK: `ATTEMPTS#${windowKey}`, SK: 'COUNT' },
             // The item removes itself an hour after its window ends.
             UpdateExpression: 'ADD #failures :one SET #ttl = if_not_exists(#ttl, :ttl)',
+            ConditionExpression: 'attribute_not_exists(#failures) OR #failures < :limit',
             ExpressionAttributeNames: { '#failures': 'failures', '#ttl': 'ttl' },
-            ExpressionAttributeValues: { ':one': 1, ':ttl': endsAt + 3600 },
+            ExpressionAttributeValues: { ':one': 1, ':ttl': endsAt + 3600, ':limit': limit },
             ReturnValues: 'UPDATED_NEW',
           })
         );
-        return { count: Number(res.Attributes?.failures ?? 1), retryAfterSecs, windowKey };
+        const count = Number(res.Attributes?.failures);
+        if (!Number.isFinite(count)) {
+          // Without the new total the limit cannot be enforced: fail closed.
+          throw new Error('UpdateItem returned no count');
+        }
+        return { counted: true, count, retryAfterSecs, windowKey };
       } catch (err) {
+        if (err instanceof Error && err.name === 'ConditionalCheckFailedException') {
+          return { counted: false, count: limit, retryAfterSecs, windowKey };
+        }
         dbFailure('countAttempt', err);
       }
     }
@@ -1161,9 +1176,12 @@ export const db = {
       }
     }
     const entry = inMemoryStore.attempts.get(windowKey) ?? { count: 0, endsAt };
+    if (entry.count >= limit) {
+      return { counted: false, count: entry.count, retryAfterSecs, windowKey };
+    }
     entry.count += 1;
     inMemoryStore.attempts.set(windowKey, entry);
-    return { count: entry.count, retryAfterSecs, windowKey };
+    return { counted: true, count: entry.count, retryAfterSecs, windowKey };
   },
 
   /** Hands back an attempt counted by countAttempt that turned out to be correct. */
@@ -1657,10 +1675,11 @@ export const db = {
             IndexName: 'GSI1',
             KeyConditionExpression: 'GSI1PK = :tpk',
             ExpressionAttributeValues: { ':tpk': `TICKET#${cleanTicket}` },
-            ScanIndexForward: false, // newest first
           })
         );
-        return fromItems<OrderRecord>(result.Items);
+        // The index is sorted by order ID, which is random, so put the
+        // newest first here.
+        return fromItems<OrderRecord>(result.Items).sort((a, b) => (a.createdAt > b.createdAt ? -1 : 1));
       } catch (err) {
         dbFailure('getOrdersByTicket', err);
       }

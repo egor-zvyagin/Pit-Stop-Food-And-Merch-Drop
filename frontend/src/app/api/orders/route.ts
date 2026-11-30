@@ -5,7 +5,7 @@ import { Ed25519PassEngine, OrderPassPayload } from '@/lib/crypto/passEngine';
 import { PIT_STOPS } from '@/data/pitStopConstantData';
 import { CATALOG_BY_ID, resolveOptionLabels } from '@/data/catalog';
 import { calculateOrderPricing } from '@/lib/pricing';
-import { CreateOrderSchema } from '@/lib/validation/schemas';
+import { CreateOrderSchema, MAX_QUANTITY_PER_LINE } from '@/lib/validation/schemas';
 import { createRateLimiter } from '@/lib/validation/rateLimit';
 import { createRequestLogger, generateRequestId } from '@/lib/logger';
 import { validateVendorAuth } from '@/lib/auth/vendorAuth';
@@ -118,6 +118,26 @@ export async function POST(request: Request) {
       logger.log({ status: 400, error: 'Unknown pickup pod' });
       return NextResponse.json(
         { success: false, code: 'UNKNOWN_STATION', error: 'Choose a pickup pod for this order' },
+        { status: 400 }
+      );
+    }
+
+    // The app sends one line per item and set of options. Lines that repeat
+    // the same item and options count as one line for the quantity limit, so
+    // twenty copies of a line cannot carry twenty times the limit.
+    const unitsPerLine = new Map<string, number>();
+    for (const l of lines) {
+      const key = `${l.catalogId}~${resolveOptionLabels(l.catalogId, l.options).join('+')}`;
+      unitsPerLine.set(key, (unitsPerLine.get(key) ?? 0) + l.quantity);
+    }
+    if (Array.from(unitsPerLine.values()).some((units) => units > MAX_QUANTITY_PER_LINE)) {
+      logger.log({ status: 400, error: 'Too many units of one item' });
+      return NextResponse.json(
+        {
+          success: false,
+          code: 'TOO_MANY_UNITS',
+          error: `No more than ${MAX_QUANTITY_PER_LINE} of one item per order`,
+        },
         { status: 400 }
       );
     }
@@ -274,13 +294,6 @@ export async function GET(request: Request) {
   const requestId = generateRequestId();
   const logger = createRequestLogger({ requestId, route: '/api/orders', method: 'GET' });
 
-  // Rate limiting comes before the PIN check, so wrong PINs are limited too.
-  const limit = staffRateLimiter.consume(request);
-  if (!limit.allowed && limit.response) {
-    logger.log({ status: 429, error: 'Rate limit exceeded' });
-    return limit.response;
-  }
-
   // Vendor PIN check
   const auth = validateVendorAuth(request);
   if (!auth.authenticated) {
@@ -289,6 +302,14 @@ export async function GET(request: Request) {
       { success: false, error: auth.error || 'Unauthorized: Missing or invalid X-Vendor-Pin' },
       { status: 401 }
     );
+  }
+
+  // The staff allowance is spent only by requests that carried the staff
+  // PIN, so traffic without it cannot use up what the terminals need.
+  const limit = staffRateLimiter.consume(request);
+  if (!limit.allowed && limit.response) {
+    logger.log({ status: 429, error: 'Rate limit exceeded' });
+    return limit.response;
   }
 
   try {

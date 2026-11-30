@@ -116,8 +116,8 @@ export interface OrderRecord {
 
 /**
  * An order as the "past orders" list sees it, looked up by ticket code alone.
- * Deliberately a short list of named fields: no collection PIN, no signed
- * pass and no seat note.
+ * Deliberately a short list of named fields, with no collection PIN and no
+ * signed pass.
  */
 export interface HistoryOrder {
   orderId: string;

@@ -69,21 +69,44 @@ function CurrentOrder({ order }: { order: ActiveOrder }) {
   const { permission, request } = useReadyAlert(order.status, `Order ${order.collectionCode}`, place);
   const ready = order.status === COLLECT_STATUS.READY;
   const collected = order.status === COLLECT_STATUS.COMPLETED;
+  const [collecting, setCollecting] = useState(false);
+  const [collectError, setCollectError] = useState<string | null>(null);
 
   async function markCollected() {
-    if (demoMode) awardOrderPoints(order.reference, order.rewardPoints);
-    updateActiveOrderStatus(COLLECT_STATUS.COMPLETED);
+    if (collecting) return;
+    setCollecting(true);
+    setCollectError(null);
     try {
-      const id = order.orderId || order.reference;
-      const pin = order.collectionCode || order.pinCode;
-      await fetch(`/api/orders/${encodeURIComponent(id)}/status`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json", ...(pin ? { "X-Order-Pin": String(pin) } : {}) },
-        body: JSON.stringify({ status: "COMPLETED", pinCode: pin }),
-      });
+      // A Demo Mode order that never reached the server has nothing to update.
+      if (!order.isLocalDemo) {
+        const id = order.orderId || order.reference;
+        const pin = order.collectionCode || order.pinCode;
+        // The signed pass proves this phone placed the order. The PIN is sent
+        // too, for servers that only know the PIN.
+        const res = await fetch(`/api/orders/${encodeURIComponent(id)}/status`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "COMPLETED", pinCode: pin, pass: order.qrPayload }),
+        });
+        // 404: the server no longer holds this order, so there is nothing to
+        // record. Any other refusal means the pickup was not recorded.
+        if (!res.ok && res.status !== 404) {
+          const data = await res.json().catch(() => null);
+          setCollectError(
+            typeof data?.error === "string" && res.status < 500
+              ? data.error
+              : "The pickup could not be recorded just now. Try again, or show this screen to staff at the pod."
+          );
+          return;
+        }
+      }
     } catch {
       // Offline: the locker scan already recorded the pickup on the staff side.
+    } finally {
+      setCollecting(false);
     }
+    if (demoMode) awardOrderPoints(order.reference, order.rewardPoints);
+    updateActiveOrderStatus(COLLECT_STATUS.COMPLETED);
   }
 
   function orderAgain() {
@@ -114,9 +137,14 @@ function CurrentOrder({ order }: { order: ActiveOrder }) {
             </div>
             <div className="w-full space-y-3 text-[15px] text-white/85">
               <p>Scan this at the locker, or type the PIN on its keypad. It works without signal.</p>
-              <Button block onClick={markCollected}>
+              <Button block onClick={markCollected} disabled={collecting}>
                 I have collected my order
               </Button>
+              {collectError && (
+                <p role="alert" className="text-[14px] font-semibold text-white">
+                  {collectError}
+                </p>
+              )}
             </div>
           </div>
         ) : collected ? (

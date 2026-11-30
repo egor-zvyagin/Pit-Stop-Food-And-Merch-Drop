@@ -59,10 +59,20 @@ export async function POST(request: Request) {
       pointsRedeemed = 0,
       idempotencyKey: bodyIdempotencyKey,
       pinCode: bodyPin,
+      pass: bodyPass,
     } = parsed.data;
 
     const resolvedMethod = method || aliasMethod || 'apple_pay';
     const idempotencyKey = headerIdempotencyKey || bodyIdempotencyKey;
+    // The key becomes part of a database key, so the header gets the same
+    // limit the schema puts on the body field.
+    if (idempotencyKey && !/^[\x21-\x7e]{1,128}$/.test(idempotencyKey)) {
+      logger.log({ status: 400, error: 'Invalid idempotency key' });
+      return NextResponse.json(
+        { success: false, error: 'Idempotency-Key must be 1 to 128 printable characters with no spaces' },
+        { status: 400 }
+      );
+    }
 
     // 2. Validate order exists. Only staff may address an order by its PIN.
     const vendor = isVendorRequest(request);
@@ -77,8 +87,9 @@ export async function POST(request: Request) {
     }
 
     // An order ID alone must not be enough to mark an order as paid: the
-    // caller has to hold the order's collection PIN or the staff PIN.
-    const caller = await resolveOrderAccess(request, order, bodyPin, vendor);
+    // caller has to hold the order's signed pass, its collection PIN or the
+    // staff PIN.
+    const caller = await resolveOrderAccess(request, order, { pin: bodyPin, pass: bodyPass }, vendor);
     if (caller.pinLocked) {
       const retryAfterSecs = caller.retryAfterSecs ?? 60;
       logger.log({ status: 429, error: 'Order PIN locked' });
@@ -95,7 +106,7 @@ export async function POST(request: Request) {
     if (caller.access === 'public') {
       logger.log({ status: 401, error: 'Missing or invalid order PIN' });
       return NextResponse.json(
-        { success: false, error: 'Unauthorized: this order\'s collection PIN is required' },
+        { success: false, error: 'Unauthorized: this order\'s pass or collection PIN is required' },
         { status: 401 }
       );
     }

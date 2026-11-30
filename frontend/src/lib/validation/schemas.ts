@@ -3,22 +3,27 @@
  * Canonical request validation for all API endpoints.
  */
 import { z } from 'zod';
+import { isValidTicketCode, normaliseTicketCode, TICKET_CODE_RULE } from '@/lib/ticketCode';
 
 // --- Shared limits ---
 /** Most units of one line. The fan app's quantity stepper stops here too. */
 export const MAX_QUANTITY_PER_LINE = 20;
-/** Most lines in one order (the same item with different options is two lines). */
-export const MAX_LINES_PER_ORDER = 20;
+/**
+ * Most lines in one order. The same item with different options is two
+ * lines, and the menu allows 28 distinct lines, so the app cannot reach this.
+ */
+export const MAX_LINES_PER_ORDER = 40;
 
 /**
- * A ticket code, trimmed and upper-cased. Every code this app knows starts
- * with "GP-"; the length and character limits keep junk out of the database.
+ * A ticket code, trimmed and upper-cased. The shape rule lives in
+ * lib/ticketCode.ts and is the same one the fan app applies, so a code the
+ * app accepts is never refused here.
  */
 export const TicketCodeSchema = z
-  .string()
-  .trim()
-  .toUpperCase()
-  .regex(/^GP-[A-Z0-9][A-Z0-9-]{0,27}$/, 'Ticket code must look like GP-1234-X');
+  .string({ error: 'ticketCode is required' })
+  .transform(normaliseTicketCode)
+  .refine((code) => code.length > 0, 'ticketCode is required')
+  .refine((code) => code.length === 0 || isValidTicketCode(code), TICKET_CODE_RULE);
 
 const ItemIdSchema = z.string().trim().min(1).max(64);
 
@@ -63,6 +68,9 @@ export const UpdateOrderStatusSchema = z.object({
     z.enum(['PREPARING', 'READY_FOR_PICKUP', 'COMPLETED'])
   ),
   pinCode: z.string().max(16).optional(),
+  // The order's signed pass, as returned when the order was placed. It
+  // proves ownership the way the PIN does, but cannot be guessed.
+  pass: z.string().max(16384).optional(),
 });
 export type UpdateOrderStatusInput = z.infer<typeof UpdateOrderStatusSchema>;
 
@@ -82,12 +90,14 @@ export const CheckoutSchema = z.object({
   idempotencyKey: z.string().max(128).optional(),
   // The order's collection PIN: proves the caller owns the order being paid.
   pinCode: z.string().max(16).optional(),
+  // The order's signed pass: proves the same thing and cannot be guessed.
+  pass: z.string().max(16384).optional(),
 });
 export type CheckoutInput = z.infer<typeof CheckoutSchema>;
 
 // --- POST /api/auth/verify-ticket ---
 export const VerifyTicketSchema = z.object({
-  ticketCode: z.string().trim().min(1, 'ticketCode is required').max(64),
+  ticketCode: TicketCodeSchema,
 });
 export type VerifyTicketInput = z.infer<typeof VerifyTicketSchema>;
 

@@ -127,17 +127,21 @@ export class TokenBucketRateLimiter {
 
 /**
  * Presets, per client:
- * - 'standard': 20 burst, 10/s (reads and polling)
+ * - 'standard': 20 burst, 10/s (reads)
  * - 'orders':   10 burst, 2/s  (placing orders and payments)
  * - 'vendor':   30 burst, 15/s (staff terminal)
+ * - 'polling':  200 burst, 100/s (an order's status, which every fan with an
+ *   order in progress polls every few seconds; a stadium's Wi-Fi or a mobile
+ *   carrier puts many fans behind one address)
  */
 export function createRateLimiter(
-  preset: 'standard' | 'orders' | 'vendor' = 'standard'
+  preset: 'standard' | 'orders' | 'vendor' | 'polling' = 'standard'
 ): TokenBucketRateLimiter {
   const presets: Record<string, RateLimiterOptions> = {
     standard: { capacity: 20, refillRatePerSecond: 10 },
     orders: { capacity: 10, refillRatePerSecond: 2 },
     vendor: { capacity: 30, refillRatePerSecond: 15 },
+    polling: { capacity: 200, refillRatePerSecond: 100 },
   };
   return new TokenBucketRateLimiter(presets[preset]);
 }

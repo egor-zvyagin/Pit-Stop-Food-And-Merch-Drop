@@ -113,7 +113,8 @@ flowchart TD
 - **The server sets the price.** Names and prices come from the catalogue and the race flag stored on the server. Client-sent names, prices and flags are ignored, an item ID that is not on the menu is refused, and a test proves a client cannot claim a post-race discount during a red flag.
 - **Kitchen options are validated.** A fan sends option IDs; only options the catalogue defines for that item are stored and shown to staff.
 - **Passes work without signal.** Each order gets an Ed25519-signed QR pass. The staff terminal verifies it on the device in about a millisecond and rejects replays.
-- **Secrets stay with their owner.** An order ID or ticket code never returns a PIN, QR payload or signature. The public tracker finds orders by ID only and shows progress only; order history is built from a fixed list of fields; and the table's key and index attributes (one of which spells out the PIN) never leave the data layer. Wrong collection PINs are counted in DynamoDB: after five for one order, that order accepts no PIN for 15 minutes.
+- **Secrets stay with their owner.** An order ID or ticket code never returns a PIN, QR payload or signature. The public tracker finds orders by ID only and shows progress, not secrets; order history is built from a fixed list of fields; and the table's key and index attributes (one of which spells out the PIN) never leave the data layer.
+- **Ownership is proved with the signed pass.** The phone that placed an order pays for it and marks it collected by sending the order's signed pass, which cannot be guessed. The 4-digit PIN works too, but wrong PINs are counted in DynamoDB with one conditional write each: after five for one order in a 15-minute window, that order takes no PIN until the window ends.
 - **Offline first.** The app shell, menu, icons and fonts ship with the app and are cached by a service worker, so the app opens with no connection after one visit. Staff actions taken offline go into an outbox that flushes on reconnect.
 - **Fails closed.** No default staff PIN and no default signing key: if either is missing, the server refuses. With DynamoDB configured, a failed call returns an error rather than invented data.
 - **Infrastructure as code.** Terraform for DynamoDB, IAM, GitHub OIDC (no long-lived AWS keys in CI), a CloudWatch dashboard and alarm.
@@ -142,8 +143,8 @@ Shared pieces live in `frontend/src/components/ui/kit.tsx` and are described in 
 - Infrastructure as code (Terraform), keyless CI through GitHub OIDC, and one verify script shared by local runs and CI.
 
 **Simulated, and labelled as such**
-- **Payment.** There is no payment provider. Checkout says so on screen; placing an order calls the payment endpoint, which only marks the order as paid, and only for a caller holding that order's PIN.
-- **Ticket verification.** Two sample ticket profiles are seeded, and any other code beginning `GP-` is accepted as a generic fan. There is no link to a real ticketing system.
+- **Payment.** There is no payment provider. Checkout says so on screen; placing an order calls the payment endpoint, which only marks the order as paid, and only for a caller holding that order's signed pass or PIN.
+- **Ticket verification.** Two sample ticket profiles are seeded, and the server gives any other code beginning `GP-` a generic profile. The fan app goes further and lets any code of an acceptable shape (up to 32 letters, digits, spaces, dots or hyphens) be used as a guest ticket. There is no link to a real ticketing system.
 - **Demo Mode.** On by default and switchable under the ticket menu. It advances an order through its stages on a timer and, with no connection, creates a local order that is labelled as never having reached a kitchen.
 - **Rewards.** Points, badges and vouchers are kept in the browser, not on the ticket. Voucher codes are checked by the server's pricing engine.
 - **Ready alerts.** A browser notification raised while the app is open or in a background tab. There is no push service, so a closed app is not notified.
@@ -155,10 +156,11 @@ Shared pieces live in `frontend/src/components/ui/kit.tsx` and are described in 
 - Rate limiting is per client (by IP address) but counted in each server instance's memory, so on serverless it is best-effort, not exact.
 - Payment idempotency keys and the "points already awarded" check are stored in DynamoDB, so they hold across server instances. In local mode they live in memory.
 - The server's rewards history is still kept per instance.
-- A fan is identified by ticket code alone, and the collection PIN is four digits. Limiting wrong PINs to five per order per 15 minutes slows guessing; it does not make four digits a strong proof of ownership.
-- Staff share one PIN, sent with every staff request. Wrong PINs are rate limited per client but there is no lockout and no per-person sign-in yet.
-- The rate limiter takes the client address from `X-Forwarded-For`, which a caller can pad with its own entries.
-- Tests run on the in-memory store. The DynamoDB code path is tested with a stubbed client and a small in-test stand-in for the table, not against a real table.
+- A fan is identified by ticket code alone. Anyone who knows a ticket code can list that ticket's orders and open their public trackers, which show the pod, the locker number, the items and a group order's seat note.
+- The collection PIN is four digits. Wrong PINs are limited to five per order per 15-minute window; the windows are fixed spans of the clock, so up to ten guesses can straddle a boundary. Anyone who has an order's ID can use that limit up and block the PIN for the rest of the window. The fan app is not affected, because it proves ownership with the signed pass.
+- Staff share one PIN, sent with every staff request, and nothing limits wrong guesses, so it has to be a long passphrase rather than a short number. There is no per-person sign-in.
+- The rate limiter takes the client address from `X-Forwarded-For`, which a caller can pad with its own entries, and fans behind one network address share an allowance.
+- Tests run on the in-memory store. The DynamoDB code path is tested with a stubbed client and an in-test stand-in for the table that parses the app's expressions and enforces DynamoDB's rules for them; it is not a run against a real table.
 - The GitHub Actions deployment role can manage IAM more broadly than this project needs.
 
 ---
@@ -168,24 +170,26 @@ Shared pieces live in `frontend/src/components/ui/kit.tsx` and are described in 
 Unit, integration, crypto, concurrency and security tests run with Vitest; browser journeys run with Playwright.
 
 ```
+✓ src/__tests__/security.test.ts               (34 tests)
 ✓ src/__tests__/geo.test.ts                    (24 tests)
-✓ src/__tests__/security.test.ts               (23 tests)
 ✓ src/__tests__/api.test.ts                    (11 tests)
 ✓ src/__tests__/crypto.test.ts                 (11 tests)
 ✓ src/__tests__/secrets.test.ts                (11 tests)
 ✓ src/__tests__/pricing.test.ts                (10 tests)
 ✓ src/__tests__/v3Features.test.ts              (9 tests)
 ✓ src/__tests__/dbFailure.test.ts               (8 tests)
+✓ src/__tests__/fakeDynamo.test.ts              (8 tests)
+✓ src/__tests__/securityDynamo.test.ts          (7 tests)
 ✓ src/__tests__/orderAccess.test.ts             (6 tests)
 ✓ src/lib/offline/__tests__/syncQueue.test.ts   (6 tests)
 ✓ src/__tests__/lockers.test.ts                 (4 tests)
 ✓ src/__tests__/sharedState.test.ts             (4 tests)
 
-Test Files  12 passed (12)
-     Tests  127 passed (127)
+Test Files  14 passed (14)
+     Tests  153 passed (153)
 ```
 
-Four suites guard the hardening work: `secrets.test.ts` (no PIN or key configured means requests are refused), `orderAccess.test.ts` (an order ID or ticket code never unlocks a PIN or pass), `dbFailure.test.ts` (a failing DynamoDB returns an error, never invented data) and `security.test.ts` (a PIN never finds an order on the public tracker, responses built from DynamoDB items carry no key attributes or secrets, items that are not on the menu are refused, and PIN guessing is limited).
+Five suites guard the hardening work: `secrets.test.ts` (no PIN or key configured means requests are refused), `orderAccess.test.ts` (an order ID or ticket code never unlocks a PIN or pass), `dbFailure.test.ts` (a failing DynamoDB returns an error, never invented data), `security.test.ts` (a PIN never finds an order on the public tracker, items that are not on the menu are refused, the signed pass proves ownership, and PIN guessing is limited even when guesses arrive together) and `securityDynamo.test.ts` (the same rules on the DynamoDB code path: responses built from stored items carry no key attributes or secrets, and wrong PINs are counted by a conditional write). `fakeDynamo.test.ts` pins the rules of the stand-in table those tests run on.
 
 ### Suite Breakdown
 
@@ -231,7 +235,7 @@ Four suites guard the hardening work: `secrets.test.ts` (no PIN or key configure
 
 ### Playwright browser suite
 
-Runs against the production build (`next build` + `next start`) on the in-memory store, on a phone viewport (Pixel 7) and a 1280×800 tablet/desktop viewport: 4 tests, 8 runs.
+Runs against the production build (`next build` + `next start`) on the in-memory store, on a phone viewport (Pixel 7) and a 1280×800 tablet/desktop viewport: 5 tests, 10 runs.
 
 ```bash
 cd frontend
@@ -240,6 +244,7 @@ npm run test:e2e
 
 - **Fan ordering flow:** menu with no console errors; an item with kitchen options and allergens; quick add; the order sheet; checkout with a group-order seat note; the pit board with a pickup PIN; the public tracker, which must not contain the PIN, QR payload or signature; past orders loaded from the server.
 - **Pickup map:** pods ranked by walk plus queue; simulating a trackside location switches to walk times from that spot.
+- **Paying and collecting:** checkout sends the order's signed pass to the payment endpoint; after five wrong PINs from someone else the PIN is refused, and the phone that placed the order still marks it collected.
 - **Staff terminal:** a wrong PIN is rejected before unlocking; locker grid, race-control flags, and the offline outbox counting a queued update.
 - **Offline app shell:** after one online visit, the menu and the staff terminal open with the network switched off.
 
@@ -299,7 +304,7 @@ Open [http://localhost:3000](http://localhost:3000) for the fan app or [http://l
 
 ### 6. Run Test Suites
 ```bash
-# Run all Vitest unit, security and concurrency suites (127 tests)
+# Run all Vitest unit, security and concurrency suites (153 tests)
 npm test
 
 # Run Playwright browser E2E suite against the production build (Mobile & Tablet Kiosk)

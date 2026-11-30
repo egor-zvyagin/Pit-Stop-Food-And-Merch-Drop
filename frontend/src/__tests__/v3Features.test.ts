@@ -357,7 +357,7 @@ describe('Pit Stop v3.0 Feature Suite: Concurrency, Security, Lockers & Offline 
       const req = new Request('http://localhost:3000/api/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items: [] }),
+        body: JSON.stringify({ items: [], stationId: 'M2', ticketCode: 'GP-3820-X' }),
       });
 
       const res = await createOrderRoute(req);
@@ -365,7 +365,7 @@ describe('Pit Stop v3.0 Feature Suite: Concurrency, Security, Lockers & Offline 
 
       const data = await res.json();
       expect(data.success).toBe(false);
-      expect(data.error).toBeDefined();
+      expect(data.error).toBe('items: Order must contain at least one item');
     });
 
     it('POST /api/orders rejects non-positive item quantities with 400', async () => {
